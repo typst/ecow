@@ -16,12 +16,7 @@ use super::Drain;
 ///
 /// This struct is created by [`EcoVec::splice()`].
 #[derive(Debug)]
-pub struct Splice<'a, I: Iterator + 'a>
-where
-    // The Clone bound is required here, because the Drop implementation calls
-    // methods that require it.
-    I::Item: Clone,
-{
+pub struct Splice<'a, I: Iterator + 'a> {
     pub(crate) drain: Drain<'a, I::Item>,
     pub(crate) replace_with: I,
 }
@@ -53,10 +48,7 @@ where
 impl<I: Iterator> ExactSizeIterator for Splice<'_, I> where I::Item: Clone {}
 
 // See also: [`crate::collections::vec_deque::Splice`].
-impl<I: Iterator> Drop for Splice<'_, I>
-where
-    I::Item: Clone,
-{
+impl<I: Iterator> Drop for Splice<'_, I> {
     fn drop(&mut self) {
         self.drain.by_ref().for_each(drop);
         // At this point draining is done and the only remaining tasks are splicing
@@ -104,7 +96,7 @@ where
 }
 
 /// Private helper methods for `Splice::drop`
-impl<T: Clone> Drain<'_, T> {
+impl<T> Drain<'_, T> {
     /// The range from `self.vec.len` to `self.tail_start` contains elements
     /// that have been moved out.
     /// Fill that range as much as possible with new elements from the `replace_with` iterator.

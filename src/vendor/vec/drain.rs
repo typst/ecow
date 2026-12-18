@@ -8,11 +8,14 @@ use core::mem;
 use core::ptr::{self, NonNull};
 use core::slice::{self};
 
+use crate::vec::UniqueEcoVec;
+
+#[allow(unused_imports)]
 use crate::EcoVec;
 
 /// A draining iterator for [`EcoVec<T>`].
 ///
-/// This `struct` is created by [`EcoVec::drain`].
+/// This `struct` is created by [`EcoVec::drain`] and [`UniqueEcoVec::drain`].
 pub struct Drain<'a, T: 'a> {
     /// Index of tail to preserve
     pub(crate) tail_start: usize,
@@ -23,7 +26,7 @@ pub struct Drain<'a, T: 'a> {
     /// Invariant: the ref count of `vec` is `1`, because it has been made
     /// unique in the corresponding [`EcoVec::drain`] call, and is mutably
     /// borrowed by the [`Drain`] struct.
-    pub(crate) vec: NonNull<EcoVec<T>>,
+    pub(crate) vec: NonNull<UniqueEcoVec<T>>,
 }
 
 impl<T: fmt::Debug> fmt::Debug for Drain<'_, T> {
