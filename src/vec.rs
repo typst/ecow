@@ -1,5 +1,6 @@
 //! A clone-on-write alternative to [`Vec`].
 
+pub use crate::vec::unique::{UniqueEcoVec, UniqueIntoIter};
 pub use crate::vendor::vec::{Drain, Splice};
 
 use core::alloc::Layout;
@@ -11,14 +12,15 @@ use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 use core::mem;
 use core::ops::Deref;
-use core::ops::{Range, RangeBounds};
+use core::ops::RangeBounds;
 use core::ptr::{self, NonNull};
 
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
 use crate::sync::atomic::{self, AtomicUsize, Ordering::*};
-use crate::vendor::slice;
+
+mod unique;
 
 /// Create a new [`EcoVec`] with the given elements.
 /// ```
@@ -192,34 +194,40 @@ impl<T> EcoVec<T> {
         }
 
         unsafe {
-            let prev = self.len;
-            self.len = 0;
-
             // Safety:
-            // - We set the length to zero first in case a drop panics, so we
-            //   leak rather than double dropping.
-            // - We have unique ownership of the backing allocation, so we can
-            //   keep it and clear it. In particular, no other vector can have
-            //   gained shared ownership in the meantime since `is_unique()`,
-            //   as this is the only live vector available for cloning and we
-            //   hold a mutable reference to it.
-            // - The pointer returned by `data_mut()` is valid for `capacity`
-            //   writes, we have the invariant `prev <= capacity` and thus,
-            //   `data_mut()` is valid for `prev` writes.
-            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(self.data_mut(), prev));
+            // - The reference count is `1` since `is_unique()` returned `true`.
+            self.clear_unchecked();
         }
+    }
+
+    /// If the reference count is `1`, returns a mutable reference to
+    /// a [`UniqueEcoVec<T>`]. Otherwise, returns `None`.
+    pub fn try_as_unique(&mut self) -> Option<&mut UniqueEcoVec<T>> {
+        if !self.is_unique() {
+            return None;
+        }
+
+        // Safety: reference count must be `1` because `is_unique` returned true
+        unsafe { Some(self.as_unique_unchecked()) }
+    }
+
+    /// If the reference count is `1`, converts `self` to a [`UniqueEcoVec<T>`].
+    /// Otherwise, returns `Err(self)`.
+    pub fn try_into_unique(mut self) -> Result<UniqueEcoVec<T>, Self> {
+        if !self.is_unique() {
+            return Err(self);
+        }
+
+        // Safety: reference count must be `1` because `is_unique` returned true
+        unsafe { Ok(self.into_unique_unchecked()) }
     }
 }
 
 impl<T: Clone> EcoVec<T> {
     /// Creates a new vector with `n` copies of `value`.
+    #[inline]
     pub fn from_elem(value: T, n: usize) -> Self {
-        let mut vec = Self::with_capacity(n);
-        for _ in 0..n {
-            // Safety: we just called `EcoVec::with_capacity()`
-            unsafe { vec.push_unchecked(value.clone()) }
-        }
-        vec
+        UniqueEcoVec::from_elem(value, n).share()
     }
 
     /// Produces a mutable slice containing the entire vector.
@@ -241,37 +249,7 @@ impl<T: Clone> EcoVec<T> {
     /// Clones the vector if its reference count is larger than 1.
     #[inline]
     pub fn push(&mut self, value: T) {
-        // Ensure unique ownership and grow the vector if necessary.
-        self.reserve((self.len == self.capacity()) as usize);
-
-        // Safety: we just called `EcoVec::reserve()`
-        unsafe {
-            self.push_unchecked(value);
-        }
-    }
-
-    /// Adds a value at the end of the vector, without reallocating.
-    ///
-    /// You must ensure that `self.is_unique()` and `self.len < self.capacity()`
-    /// hold, by calling `EcoVec::with_capacity()` or `EcoVec::reserve()`.
-    #[inline]
-    unsafe fn push_unchecked(&mut self, value: T) {
-        debug_assert!(self.is_unique());
-        debug_assert!(self.len < self.capacity());
-
-        unsafe {
-            // Safety:
-            // - The caller must ensure that the reference count is `1`.
-            // - The pointer returned by `data_mut()` is valid for `capacity`
-            //   writes.
-            // - The caller must ensure that `len < capacity`.
-            // - Thus, `data_mut() + len` is valid for one write.
-            ptr::write(self.data_mut().add(self.len), value);
-
-            // Safety:
-            // Since we reserved space, we maintain `len <= capacity`.
-            self.len += 1;
-        }
+        self.as_unique().push(value);
     }
 
     /// Removes the last element from a vector and returns it, or `None` if the
@@ -284,19 +262,7 @@ impl<T: Clone> EcoVec<T> {
             return None;
         }
 
-        self.make_unique();
-
-        unsafe {
-            // Safety:
-            // Cannot underflow because `is_empty` returned `false`.
-            self.len -= 1;
-
-            // Safety:
-            // - The reference count is `1` because of `make_unique`.
-            // - The pointer returned by `data()` is valid for `len` reads and
-            //   thus `data() + new_len` is valid for one read.
-            Some(ptr::read(self.data().add(self.len)))
-        }
+        self.as_unique().pop()
     }
 
     /// Inserts an element at an `index` within the vector, shifting all
@@ -306,37 +272,7 @@ impl<T: Clone> EcoVec<T> {
     ///
     /// Panics if `index > len`.
     pub fn insert(&mut self, index: usize, value: T) {
-        if index > self.len {
-            out_of_bounds(index, self.len);
-        }
-
-        // Ensure unique ownership and grow the vector if necessary.
-        self.reserve((self.len == self.capacity()) as usize);
-
-        unsafe {
-            // Safety:
-            // - The reference count is `1` because of `reserve`.
-            // - The pointer returned by `data_mut()` is valid for `len`
-            //   reads and `capacity` writes of `T`.
-            // - Thus, `at` is valid for `len - index` reads of `T`
-            // - And `at` is valid for `capacity - index` writes of `T`.
-            //   Because of the `reserve` call, we have `len < capacity` and
-            //   thus `at + 1` is valid for `len - index` writes of `T`.
-            let at = self.data_mut().add(index);
-            ptr::copy(at, at.add(1), self.len - index);
-
-            // Safety:
-            // - The pointer returned by `data_mut()` is valid for `capacity`
-            //   writes.
-            // - Due to the bounds check above, `index <= len`
-            // - Due to the reserve check, `len < capacity`.
-            // - Thus, `data() + index` is valid for one write.
-            ptr::write(at, value);
-
-            // Safety:
-            // Since we reserved space, we maintain `len <= capacity`.
-            self.len += 1;
-        }
+        self.as_unique().insert(index, value);
     }
 
     /// Removes and returns the element at position `index` within the vector,
@@ -346,36 +282,7 @@ impl<T: Clone> EcoVec<T> {
     ///
     /// Panics if `index >= len`.
     pub fn remove(&mut self, index: usize) -> T {
-        if index >= self.len {
-            out_of_bounds(index, self.len);
-        }
-
-        self.make_unique();
-
-        unsafe {
-            // Safety:
-            // - The reference count is `1` because of `make_unique`.
-            // - The pointer returned by `data()` is valid for `len` reads.
-            // - Due to the check above, `index < len`.
-            // - Thus, `at` is valid for one read.
-            let at = self.data_mut().add(index);
-            let value = ptr::read(at);
-
-            // Safety:
-            // - The pointer returned by `data()` is valid for `len` reads and
-            //   `capacity` writes.
-            // - Thus, `at + 1` is valid for `len - index - 1` reads.
-            // - Thus, `at` is valid for `capacity - index` writes.
-            // - Due to the invariant `len <= capacity`, `at` is also valid
-            //   for `len - index - 1` writes.
-            ptr::copy(at.add(1), at, self.len - index - 1);
-
-            // Safety:
-            // Cannot underflow because `index < len` and thus `len > 0`.
-            self.len -= 1;
-
-            value
-        }
+        self.as_unique().remove(index)
     }
 
     /// Retains only the elements specified by the predicate.
@@ -385,27 +292,12 @@ impl<T: Clone> EcoVec<T> {
     /// Note that this clones the vector even if `f` always returns `true`. To
     /// prevent that, you can first iterate over the vector yourself and then
     /// only call `retain` if your condition is `false` for some element.
-    pub fn retain<F>(&mut self, mut f: F)
+    #[inline]
+    pub fn retain<F>(&mut self, f: F)
     where
         F: FnMut(&mut T) -> bool,
     {
-        // Modified from: https://github.com/servo/rust-smallvec
-        // Copyright (c) 2018 The Servo Project Developers
-        let len = self.len;
-        let values = self.make_mut();
-
-        let mut del = 0;
-        for i in 0..len {
-            if !f(&mut values[i]) {
-                del += 1;
-            } else if del > 0 {
-                values.swap(i - del, i);
-            }
-        }
-
-        if del > 0 {
-            self.truncate(len - del);
-        }
+        self.as_unique().retain(f)
     }
 
     /// Removes the subslice indicated by the given range from the vector,
@@ -416,37 +308,7 @@ impl<T: Clone> EcoVec<T> {
     where
         R: RangeBounds<usize>,
     {
-        // Adapted from Rust's `Vec::drain` function (MIT).
-        // Copyright (c) The Rust Project Contributors
-        // See NOTICE for full attribution.
-
-        // Memory safety
-        //
-        // When the Drain is first created, it shortens the length of
-        // the source vector to make sure no uninitialized or moved-from elements
-        // are accessible at all if the Drain's destructor never gets to run.
-        //
-        // Drain will ptr::read out the values to remove.
-        // When finished, remaining tail of the vec is copied back to cover
-        // the hole, and the vector length is restored to the new length.
-        //
-        let len = self.len();
-        let Range { start, end } = slice::range(range, ..len);
-
-        self.make_unique();
-
-        unsafe {
-            // set self.vec length's to start, to be safe in case Drain is leaked
-            self.len = start;
-            let range_slice =
-                core::slice::from_raw_parts(self.ptr.as_ptr().add(start), end - start);
-            Drain {
-                tail_start: end,
-                tail_len: len - end,
-                iter: range_slice.iter(),
-                vec: NonNull::from(self),
-            }
-        }
+        self.as_unique().drain(range)
     }
 
     /// Creates a splicing iterator that replaces the specified range in the
@@ -460,14 +322,7 @@ impl<T: Clone> EcoVec<T> {
         R: RangeBounds<usize>,
         I: IntoIterator<Item = T>,
     {
-        // Adapted from Rust's `Vec::splice` function (MIT).
-        // Copyright (c) The Rust Project Contributors
-        // See NOTICE for full attribution.
-
-        Splice {
-            drain: self.drain(range),
-            replace_with: replace_with.into_iter(),
-        }
+        self.as_unique().splice(range, replace_with)
     }
 
     /// Shortens the vector, keeping the first `target` elements and dropping
@@ -480,17 +335,17 @@ impl<T: Clone> EcoVec<T> {
             return;
         }
 
-        if !self.is_unique() {
+        let Some(vec) = self.try_as_unique() else {
             // Safety: Just checked bounds.
             *self = Self::from(unsafe { self.get_unchecked(..target) });
             return;
-        }
+        };
 
         unsafe {
             // Safety:
             // - The reference count is `1` because of `is_unique`.
             // - `target < len` because we checked this above.
-            self.truncate_unchecked(target);
+            vec.truncate_unchecked(target);
         }
     }
 
@@ -500,11 +355,7 @@ impl<T: Clone> EcoVec<T> {
     /// for `additional` more elements.
     pub fn reserve(&mut self, additional: usize) {
         let capacity = self.capacity();
-        let mut target = capacity;
-
-        if additional > capacity - self.len {
-            target = Self::amortized_cap(self.len, additional, capacity);
-        }
+        let target = self.reserve_target(capacity, additional);
 
         if !self.is_unique() {
             let mut vec = Self::with_capacity(target);
@@ -531,17 +382,7 @@ impl<T: Clone> EcoVec<T> {
             return;
         }
 
-        self.reserve(slice.len());
-
-        for value in slice {
-            // Safety:
-            // - The reference count is `1` because of `reserve`.
-            // - `self.len < self.capacity()` because we reserved space for
-            //   `slice.len()` more elements.
-            unsafe {
-                self.push_unchecked(value.clone());
-            }
-        }
+        self.as_unique().extend_from_slice(slice);
     }
 
     /// Pushes all elements in a trusted-len iterator to the vector.
@@ -562,67 +403,39 @@ impl<T: Clone> EcoVec<T> {
             return;
         }
 
-        self.reserve(count);
+        self.as_unique().extend_from_trusted(iter);
+    }
 
-        for value in iter {
-            // Safety:
-            // - The reference count is `1` because of `reserve`.
-            // - `self.len < self.capacity()` because we reserved space for
-            //   `iter.len()` more elements.
-            unsafe {
-                self.push_unchecked(value);
-            }
+    /// Returns a mutable reference to this vector as a [`UniqueEcoVec<T>`].
+    ///
+    /// Clones the vector if its reference count is larger than 1.
+    pub fn as_unique(&mut self) -> &mut UniqueEcoVec<T> {
+        self.make_unique();
+
+        unsafe {
+            // SAFETY:
+            // `self` is known to be unique due to `make_unique()`, which is the
+            // only invariant of this method
+            self.as_unique_unchecked()
+        }
+    }
+
+    /// Returns a this vector as a [`UniqueEcoVec<T>`].
+    ///
+    /// Clones the vector if its reference count is larger than 1.
+    pub fn into_unique(mut self) -> UniqueEcoVec<T> {
+        self.make_unique();
+
+        unsafe {
+            // SAFETY:
+            // `self` is known to be unique due to `make_unique()`, which is the
+            // only invariant of this method
+            self.into_unique_unchecked()
         }
     }
 }
 
 impl<T> EcoVec<T> {
-    /// Forces the length of the vector to `new_len`.
-    ///
-    /// # Safety
-    /// - `new_len` must be less than or equal to [`Self::capacity()`].
-    /// - The elements at `old_len..new_len` must be initialized.
-    pub(crate) unsafe fn set_len(&mut self, new_len: usize) {
-        self.len = new_len;
-    }
-
-    /// Returns a raw pointer to the vector's buffer, or a dangling raw pointer
-    /// valid for zero sized reads if the vector didn't allocate.
-    pub(crate) fn as_ptr(&self) -> *const T {
-        self.ptr.as_ptr()
-    }
-
-    /// Returns a raw mutable pointer to the vector's buffer, or a dangling
-    /// raw pointer valid for zero sized reads if the vector didn't allocate.
-    pub(crate) fn as_mut_ptr(&mut self) -> *mut T {
-        self.ptr.as_ptr()
-    }
-
-    /// # Safety
-    ///
-    /// May only be called if:
-    /// - the reference count is `1`, and
-    /// - `target < len` (i.e., this methods shrinks, it doesn't grow).
-    pub(crate) unsafe fn truncate_unchecked(&mut self, target: usize) {
-        let rest = self.len - target;
-        unsafe {
-            // Safety:
-            // - Since `target < len`, we maintain `len <= capacity`.
-            self.len = target;
-
-            // Safety:
-            // - The caller must ensure that the reference count is `1`.
-            // - The pointer returned by `data_mut()` is valid for `capacity`
-            //   writes.
-            // - We have the invariant `len <= capacity`.
-            // - Thus, `data_mut() + target` is valid for `len - target` writes.
-            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
-                self.data_mut().add(target),
-                rest,
-            ));
-        }
-    }
-
     /// Grow the capacity to at least the `target` size.
     ///
     /// May only be called if:
@@ -826,6 +639,224 @@ impl<T> EcoVec<T> {
             .max(2 * capacity)
             .max(Self::min_cap())
     }
+
+    /// Adds a value at the end of the vector, without reallocating.
+    ///
+    /// You must ensure that `self.is_unique()` and `self.len < self.capacity()`
+    /// hold, by calling `EcoVec::with_capacity()` or `EcoVec::reserve()`.
+    #[inline]
+    unsafe fn push_unchecked(&mut self, value: T) {
+        debug_assert!(self.is_unique());
+        debug_assert!(self.len < self.capacity());
+
+        unsafe {
+            // Safety:
+            // - The caller must ensure that the reference count is `1`.
+            // - The pointer returned by `data_mut()` is valid for `capacity`
+            //   writes.
+            // - The caller must ensure that `len < capacity`.
+            // - Thus, `data_mut() + len` is valid for one write.
+            ptr::write(self.data_mut().add(self.len), value);
+
+            // Safety:
+            // Since we reserved space, we maintain `len <= capacity`.
+            self.len += 1;
+        }
+    }
+    /// Removes the last element from a vector and returns it.
+    ///
+    /// # Safety
+    ///
+    /// - The reference count must be `1`.
+    /// - This vector must not be empty.
+    #[inline]
+    unsafe fn pop_unchecked(&mut self) -> T {
+        unsafe {
+            // Safety:
+            // Cannot underflow because `self` is known to not be empty as a
+            // safety invariant.
+            self.len -= 1;
+
+            // Safety:
+            // - The reference count is known to be `1` as a safety invariant.
+            // - The pointer returned by `data()` is valid for `len` reads and
+            //   thus `data() + new_len` is valid for one read.
+            ptr::read(self.data().add(self.len))
+        }
+    }
+
+    /// Inserts an element at an `index` within the vector, shifting all
+    /// elements after it to the right.
+    ///
+    /// # Safety
+    ///
+    /// - `index <= self.len` must be true.
+    /// - The capacity must be greater than `self.len`.
+    /// - The reference count must be `1`.
+    #[inline]
+    unsafe fn insert_unchecked(&mut self, index: usize, value: T) {
+        unsafe {
+            // Safety:
+            // - The reference count is known to be `1` as a safety invariant.
+            // - The pointer returned by `data_mut()` is valid for `len`
+            //   reads and `capacity` writes of `T`.
+            // - Thus, `at` is valid for `len - index` reads of `T`
+            // - And `at` is valid for `capacity - index` writes of `T`. we know
+            //   `len < capacity` as a safety invariant and thus `at + 1` is
+            //   valid for `len - index` writes of `T`.
+            let at = self.data_mut().add(index);
+            ptr::copy(at, at.add(1), self.len - index);
+
+            // Safety:
+            // - The pointer returned by `data_mut()` is valid for `capacity`
+            //   writes.
+            // - As a safety invariant, `index <= len`
+            // - As a safety invariant, `len < capacity`.
+            // - Thus, `data() + index` is valid for one write.
+            ptr::write(at, value);
+
+            // Safety:
+            // Since we reserved space, we maintain `len <= capacity`.
+            self.len += 1;
+        }
+    }
+
+    /// Removes and returns the element at position `index` within the vector,
+    /// shifting all elements after it to the left.
+    ///
+    /// # Safety
+    ///
+    /// - `index` must be less than `self.len`.
+    /// - The reference count must be `1`.
+    unsafe fn remove_unchecked(&mut self, index: usize) -> T {
+        unsafe {
+            // Safety:
+            // - The reference count is known to be `1` as a safety invariant.
+            // - The pointer returned by `data()` is valid for `len` reads.
+            // - As a safety invariant `index < len`.
+            // - Thus, `at` is valid for one read.
+            let at = self.data_mut().add(index);
+            let value = ptr::read(at);
+
+            // Safety:
+            // - The pointer returned by `data()` is valid for `len` reads and
+            //   `capacity` writes.
+            // - Thus, `at + 1` is valid for `len - index - 1` reads.
+            // - Thus, `at` is valid for `capacity - index` writes.
+            // - Due to the invariant `len <= capacity`, `at` is also valid
+            //   for `len - index - 1` writes.
+            ptr::copy(at.add(1), at, self.len - index - 1);
+
+            // Safety:
+            // Cannot underflow because `index < len` and thus `len > 0`.
+            self.len -= 1;
+
+            value
+        }
+    }
+
+    /// Removes all values from the vector.
+    ///
+    /// # Safety
+    /// - The reference count must be `1`.
+    #[inline]
+    unsafe fn clear_unchecked(&mut self) {
+        unsafe {
+            let prev = self.len;
+            self.len = 0;
+
+            // Safety:
+            // - We set the length to zero first in case a drop panics, so we
+            //   leak rather than double dropping.
+            // - We have unique ownership of the backing allocation, so we can
+            //   keep it and clear it. In particular, no other vector can have
+            //   gained shared ownership in the meantime since `is_unique()`,
+            //   as this is the only live vector available for cloning and we
+            //   hold a mutable reference to it.
+            // - The pointer returned by `data_mut()` is valid for `capacity`
+            //   writes, we have the invariant `prev <= capacity` and thus,
+            //   `data_mut()` is valid for `prev` writes.
+            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(self.data_mut(), prev));
+        }
+    }
+
+    /// Computes the target size given the current capacity and the number of
+    /// elements to be added.
+    #[inline]
+    pub(crate) fn reserve_target(&self, capacity: usize, additional: usize) -> usize {
+        if additional > capacity - self.len {
+            Self::amortized_cap(self.len, additional, capacity)
+        } else {
+            capacity
+        }
+    }
+
+    /// Converts a mutable reference to `self` to a `&mut UniqueEcoVec<T>`.
+    ///
+    /// # Safety
+    ///
+    /// - The reference count must be `1`.
+    #[inline]
+    pub(crate) unsafe fn as_unique_unchecked(&mut self) -> &mut UniqueEcoVec<T> {
+        let unique_ptr = self as *mut EcoVec<T> as *mut UniqueEcoVec<T>;
+
+        unsafe {
+            // Safety:
+            // - `UniqueEcoVec` is `repr(transparent)`, so the pointer cast is
+            //   valid.
+            // - `self` is known to be unique as a safety invariant of this
+            //   function, so it can safely be used as the inner value of
+            //   `UniqueEcoVec<T>`.
+            &mut *unique_ptr
+        }
+    }
+
+    /// Converts `self` to a `UniqueEcoVec<T>`.
+    ///
+    /// # Safety
+    ///
+    /// - The reference count must be `1`.
+    #[inline]
+    pub(crate) const unsafe fn into_unique_unchecked(self) -> UniqueEcoVec<T> {
+        // Safety:
+        // - The reference count is `1` as a safety invariant.
+        unsafe { UniqueEcoVec::new_unchecked(self) }
+    }
+
+    /// Drops all elements and deallocates the backing allocation.
+    ///
+    /// This is only intended to be called in a `Drop` implementation.
+    ///
+    /// # Safety
+    /// - There must be no other references to the backing allocation.
+    /// - The vector must not be used in any way after calling this method.
+    unsafe fn drop_and_dealloc(&mut self) {
+        // Ensures that the backing storage is deallocated even if one of the
+        // element drops panics.
+        struct Dealloc(*mut u8, Layout);
+
+        impl Drop for Dealloc {
+            fn drop(&mut self) {
+                // Safety: See below.
+                unsafe {
+                    alloc::alloc::dealloc(self.0, self.1);
+                }
+            }
+        }
+
+        // Safety:
+        // The vector has a header, so `self.allocation()` points to an
+        // allocation with the layout of current capacity.
+        let _dealloc =
+            unsafe { Dealloc(self.allocation_mut(), Self::layout(self.capacity())) };
+
+        unsafe {
+            // Safety:
+            // No other vector references the backing allocation (just checked).
+            // For more details, see `Self::as_slice()`.
+            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(self.data_mut(), self.len));
+        }
+    }
 }
 
 impl<T: Clone> EcoVec<T> {
@@ -922,30 +953,13 @@ impl<T> Drop for EcoVec<T> {
         // See Arc's drop impl for details.
         atomic::fence(Acquire);
 
-        // Ensures that the backing storage is deallocated even if one of the
-        // element drops panics.
-        struct Dealloc(*mut u8, Layout);
-
-        impl Drop for Dealloc {
-            fn drop(&mut self) {
-                // Safety: See below.
-                unsafe {
-                    alloc::alloc::dealloc(self.0, self.1);
-                }
-            }
-        }
-
-        // Safety:
-        // The vector has a header, so `self.allocation()` points to an
-        // allocation with the layout of current capacity.
-        let _dealloc =
-            unsafe { Dealloc(self.allocation_mut(), Self::layout(self.capacity())) };
-
         unsafe {
             // Safety:
-            // No other vector references the backing allocation (just checked).
-            // For more details, see `Self::as_slice()`.
-            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(self.data_mut(), self.len));
+            // - We've already checked the reference count to ensure there are
+            //   no other references.
+            // - This is the last usage of the vector in the drop impl.
+            // - It's undefined behavior to reference this after dropping.
+            self.drop_and_dealloc();
         }
     }
 }
@@ -1081,18 +1095,14 @@ impl<T: Clone> From<&[T]> for EcoVec<T> {
     }
 }
 
-impl<T: Clone, const N: usize> From<[T; N]> for EcoVec<T> {
+impl<T, const N: usize> From<[T; N]> for EcoVec<T> {
+    #[inline]
     fn from(array: [T; N]) -> Self {
-        let mut vec = Self::new();
-        unsafe {
-            // Safety: Array's IntoIter implements `TrustedLen`.
-            vec.extend_from_trusted(array);
-        }
-        vec
+        UniqueEcoVec::from(array).share()
     }
 }
 
-impl<T: Clone> From<Vec<T>> for EcoVec<T> {
+impl<T> From<Vec<T>> for EcoVec<T> {
     /// Allocates a new EcoVec, and moves other's items into it.
     fn from(mut other: Vec<T>) -> Self {
         let len = other.len();
@@ -1147,13 +1157,9 @@ impl<T: Clone, const N: usize> TryFrom<EcoVec<T>> for [T; N] {
     }
 }
 
-impl<T: Clone> FromIterator<T> for EcoVec<T> {
+impl<T> FromIterator<T> for EcoVec<T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
-        let iter = iter.into_iter();
-        let hint = iter.size_hint().0;
-        let mut vec = Self::with_capacity(hint);
-        vec.extend(iter);
-        vec
+        UniqueEcoVec::from_iter(iter).share()
     }
 }
 
